@@ -11,7 +11,9 @@ dependencies = [
     "numpy",
     "pint_xarray",
     "matplotlib",
+    "plotly",
     "scipy",
     "pandas",
     "openpyxl",
+    "h5py",
 ]

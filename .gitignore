@@ -1,0 +1,13 @@
+# virtual environment
+myenv/
+
+# python build / cache files
+__pycache__/
+*.pyc
+*.egg-info/
+
+# large binaries (kept on disk, not in git)
+tests/io/load_bgdata_ophir_as_dataarray/Ophir_Camera.bgData
+apps/camera_viewer_example.mp4
+tests/test_visualize/plotly_2D.html
+tests/test_visualize/plotly_2D_log.html

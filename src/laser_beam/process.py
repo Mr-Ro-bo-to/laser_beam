@@ -1,14 +1,22 @@
 
+import warnings
+
 import numpy as np
+import pint
 import xarray as xr
 
-from laser_beam.utils import rescale_by_units, pixel_size, set_statistics
+from laser_beam.units import ureg
+from laser_beam.utils import rescale_by_units, pixel_size_coord, set_statistics
+from laser_beam.utils import compare_grids, combine_units
+from laser_beam.utils import ARBITRARY_UNITS
 from laser_beam.visualize import add_rectangle_overlay
 
 __all__ = [
-    'crop', 'cross_section', 
+    'crop', 'cross_section',
     'beam_arithmetic',
-    'set_Energy',
+    'combine_beams',
+    'integrate', 'normalize',
+    'set_energy', 'set_peak_intensity',
     ]
 
 # crop laser beam along given dimensions and ranges
@@ -23,7 +31,7 @@ def crop(beam,
 
     add overlay to source (optionally): used for visualizaion 
     
-    Example: crop(ds, wavelength=(400, 700, 'nm'), x=(0, 5, 'cm'))
+    Example: crop(da, wavelength=(400, 700, 'nm'), x=(0, 5, 'cm'))
     """
     # make copy of beam for output
     beam_out = beam.copy()
@@ -39,7 +47,21 @@ def crop(beam,
     for dim, params in kwargs.items():
         #print(f"  {dim}: {params}")
         # unpack params
-        start, stop, unit = params
+
+        params = tuple(params)
+        # (start, stop, unit)
+        if len(params) == 3:
+            start, stop, unit = params
+            center = False
+        # (start, stop, unit, 'center')
+        elif len(params) == 4:
+            start, stop, unit, center_str  = params
+            if center_str == 'center':
+                center = True
+            else:
+                raise ValueError(f"Params for '{dim}' must be (start, stop, 'unit', 'center') but got ({start}, {stop}, '{unit}', '{center_str}')")                  
+        else:
+            raise ValueError(f"Params for '{dim}' must be (start, stop, unit) or (start, stop, 'unit', 'center')  but got ({start}, {stop}, '{unit}', '{center_str}')")
 
         if dim not in beam.dims:
             raise ValueError(f"Dimension '{dim}' not found in the xarray object.")
@@ -63,6 +85,13 @@ def crop(beam,
             {dim: slice(start, stop)}
         )
 
+        # shift coordinate axis so midpoint becomes zero
+        if center:
+            coord = beam_out[dim].values
+            midpoint = (coord[0] + coord[-1]) / 2
+            beam_out[dim] = beam_out[dim] - midpoint
+            beam_out[dim].attrs['center_offset'] = float(midpoint)
+
         # calculate statistics:
         if calc_statistics:
             beam_out = set_statistics(beam_out)
@@ -79,7 +108,7 @@ def crop(beam,
         overlay_dims[dim] = {
             "start": start,
             "stop": stop,
-            "unit": beam.coords[dim].units,
+            "units": beam.coords[dim].units,
         }
 
     # append overlay to input beam
@@ -99,8 +128,8 @@ def crop(beam,
 
 # reduce/project along one dimesion using certain range
 def cross_section(
-    da,
-    method="mean",
+    beam: xr.DataArray,
+    method: str ="mean",
     label=None,
     overlay_add=True,
     overlay_label=None,
@@ -144,20 +173,20 @@ def cross_section(
     start, stop, unit = params
 
     # validate dimension exists
-    if dim not in da.dims:
+    if dim not in beam.dims:
         raise ValueError(f"Dimension '{dim}' not found in DataArray.")
 
     #print(f"Cross section: '{dim}' from {start} to {stop} {unit} using '{method}'")
 
     # --- Step 2: copy input (same pattern as crop) ---
-    da_out = da.copy()
-    da_out.attrs = dict(da.attrs)
+    da_out = beam.copy()
+    da_out.attrs = dict(beam.attrs)
 
     # remove existing overlays, not relevant for new beam
     da_out.attrs.pop("overlays", None)
 
     # --- Step 3: unit handling ---
-    coord = da.coords[dim]
+    coord = beam.coords[dim]
 
     if not hasattr(coord, "units"):
         raise AttributeError(f"Coordinate '{dim}' has no 'units' attribute.")
@@ -179,37 +208,37 @@ def cross_section(
 
     # --- Step 5: reduction ---
     if method == "mean":
-        da_cross_section = da_sel.mean(dim=dim)
+        beam_cross_section = da_sel.mean(dim=dim)
     elif method == "sum":
-        da_cross_section = da_sel.sum(dim=dim)
+        beam_cross_section = da_sel.sum(dim=dim)
     else:
         raise ValueError(f"Unknown method '{method}'. Use 'mean' or 'sum'.")
     
     # calculate statistics:
     if calc_statistics:
-        da_cross_section = set_statistics(da_cross_section)
+        beam_cross_section = set_statistics(beam_cross_section)
 
     # set label of new beam
     if label is None:
-        da_cross_section.attrs["label"] = f"{beam.attrs['label']}: cross section"
+        beam_cross_section.attrs["label"] = f"{beam.attrs['label']}: cross section"
 
     else:
-        da_cross_section.attrs["label"] = label
+        beam_cross_section.attrs["label"] = label
 
 
     # append attributes describing reduction 
-    da_cross_section.attrs["cross section"] = {
+    beam_cross_section.attrs["cross section"] = {
         "dim": dim,
         "start": start,
         "stop": stop,
-        "unit": coord_unit,
+        "units": coord_unit,
         "method": method,
     }
         # --- Step 6: add overlay to original DataArray ---
     if overlay_add:
         # add overlay attribute if not there yet
-        if "overlays" not in da.attrs:
-            da.attrs["overlays"] = []
+        if "overlays" not in beam.attrs:
+            beam.attrs["overlays"] = []
 
         # set dimensions
         overlay_dims = {}
@@ -217,39 +246,281 @@ def cross_section(
         overlay_dims[dim] = {
             "start": start,
             "stop": stop,
-            "unit": coord_unit,
+            "units": coord_unit,
         }
         
         if overlay_label is None:
-            overlay_label = f"{da_cross_section.attrs.get('label')}"
+            overlay_label = f"{beam_cross_section.attrs.get('label')}"
 
         # add overlay meta data to da, use default style
-        add_rectangle_overlay(da, 
+        add_rectangle_overlay(beam, 
             overlay_dims = overlay_dims, 
             label = overlay_label,
         )
 
-    return da_cross_section 
+    return beam_cross_section 
 
+# def apply_coordinate_center_shift(da, dim):
+#     """Shift coordinate so the midpoint of dim becomes zero."""
+#     coord = da[dim].values
+#     midpoint = (coord[0] + coord[-1]) / 2
+#     da[dim] = da[dim] - midpoint
+#     # propagate to attrs if you store the physical offset
+#     da[dim].attrs['center_offset'] = float(midpoint)
+#     return da
+
+def integrate(
+    beam: xr.DataArray,
+    dims: list[str] | None = None,
+    unit: str | None = None,
+    angular_frequency: bool = False, 
+    ):
+
+    """
+    Integrate the beam over specified dimensions, taking into account pixel sizes and units.
+
+    Decide:
+    - handle 'arb.u.' units (return sum or raise error?)
+    - handle angular units (ex. 'rad/s' for frequency)
+    """
+    
+    # --- validate dims ---
+
+    # get all dimensions with size > 1 if dims is None
+    if dims is None:
+        dims = [d for d in beam.dims if beam.sizes[d] > 1]
+    else:
+        # check that all specified dims are in beam.dims
+        missing_dims = set(dims) - set(beam.dims)
+        if missing_dims:
+            raise ValueError(f"Dimensions {missing_dims} not found in DataArray: {beam.dims}")
+        
+        # check for singleton dimensions (size = 1)
+        singleton = [d for d in dims if beam.sizes[d] == 1]
+        if singleton:
+            raise ValueError(
+                f"Cannot integrate over singleton dimension(s) {singleton}: "
+                "pixel size is undefined for a single point."
+            )
+        
+    # --- validate units ---
+    beam_units = beam.attrs.get('units')
+    if beam_units is None:
+        raise ValueError("beam has no 'units' attribute")
+    
+    if beam_units in ARBITRARY_UNITS:
+        raise ValueError(f"beam has arbitrary units '{beam_units}', cannot integrate")
+    
+    # --- calculate pixel area and units ---
+    pixel = ureg.Quantity(1.0, '')
+    for dim in dims:
+        coord = beam[dim]
+        coord_units  = coord.attrs.get('units')
+
+        # check if units attribute exists
+        if coord_units is None:
+            raise ValueError(f"Coordinate '{dim}' has no 'units' attribute")
+        
+        # check if units are not arbitrary
+        if coord_units in ARBITRARY_UNITS:
+            raise ValueError(f"coordinate '{dim}' has arbitrary units '{coord_units}', cannot integrate")
+        
+        # validate that coord_units is a valid physical units
+        try:
+            ureg.Unit(coord_units)
+        except pint.errors.UndefinedUnitError as e:
+            raise ValueError(f"Coordinate '{dim}' has invalid units '{coord_units}'") from e
+        
+        # 'expand' pixel size by this dimension 
+        pixel = pixel * ureg.Quantity(pixel_size_coord(coord), coord_units)
+
+    # --- calculate integral ---
+    # sum sum sum
+    sum_values = beam.sum(dim=dims).values
+
+    # combine sum with pixel area and units
+    integral_qt = ureg.Quantity(sum_values, beam_units) * pixel
+
+    # reduce units (ex. J/cm² * mm² = J * 10^-2)
+    reduced = integral_qt.to_reduced_units()
+
+    # dequantify: get magnitude and units as string
+    integral_value = reduced.magnitude
+    integral_units = str(reduced.units)
+
+    # rescale to user-specified unit if given
+    if unit is not None:
+        integral_value = rescale_by_units(integral_value, integral_units, unit, angular_frequency)
+        integral_units = unit
+
+    return integral_value, integral_units
+
+
+
+def normalize(
+    beam: xr.DataArray,
+    value: float,              
+    units: str,                 # unit of the integral value, ex. 'mJ', 'J', 'W/cm²'
+    dims: list[str] | None = None,
+    angular_frequency: bool = False,
+    label: str | None = None,
+    ) -> xr.DataArray:
+
+    """
+    Scale values such that the integral gives the integral_value
+
+    ToDo/Check: 
+    - how to handle anything in angular units. Ex dim='w' with coordinate units = 'rad/s' but da.units 'J/Hz'
+    - fix 'arb.u.' 
+    """
+
+    # make truely new instance of beam to not overwrite input object
+    beam = beam.copy(deep=True)
+    
+    # remove singleton dimension (length = 1)
+    beam = beam.squeeze()
+
+    integral, _ = integrate(beam, dims=dims, unit=units, angular_frequency=angular_frequency)
+
+    if np.size(integral) == 1:
+        scaling_factor = value / integral
+    else: 
+        # ToDo handle case where integral returns multiple values
+        raise ValueError(f"Integral returned multiple values {integral}, expected a single value.")
+    
+    beam.values = beam.values * scaling_factor
+
+    if label is not None:
+        beam.attrs['label'] = label
+
+    return beam
+
+    # # if dims argument not given, use all beam dimensions
+    # if dims is None:
+    #     dims = beam.dims
+    
+    # # get dims that are part of dims but not parts of beam.dims
+    # missing_dims = set(dims) - set(beam.dims)
+
+    # if missing_dims:
+    #     raise ValueError(
+    #         f" Dimensions {missing_dims} not found in Datarray: {beam.dims}"
+    #     )
+    
+
+    # # initialize n-dim pixel area and unit
+    # pixel_area = 1
+    # pixel_units = ''
+
+    # # loop through dimensions
+    # for dim in dims:
+    #     coordinate = beam[dim]
+        
+    #     # get pixel size of coordinate, raise error if not equaly spaced
+    #     pixel_size_coordinate = pixel_size_coord(coordinate)
+        
+    #     pixel_area *= pixel_size_coordinate
+
+    #     coord_units = coordinate.attrs['units']
+
+    #     # validate coord_units is valid pint (unit library) unit
+    #     try:
+    #         ureg.Unit(coord_units)
+    #     except Exception as e:
+    #         raise ValueError(f"Coordinate '{dim}' has invalid units '{coord_units}': {e}")
+
+    #     pixel_units = str(ureg.Unit(pixel_units) * ureg.Unit(coord_units))
+
+    
+    # # unit stuff
+
+    # # units of input beam
+    # units_input = beam.attrs['units']
+
+    # # target units
+    # if target_units is None:
+    #     target_units = units_input
+    
+    # # if beam units = 'arb.u'
+    # if units_input in ARBITRARY_UNITS:
+    #     unit_combined = target_units
+    # else:
+    #     unit_combined = ureg.Unit(units_input) * ureg.Unit(pixel_units)
+
+    # # units of the integral from units from beam.units and all coordiante.units (ex.: [Fluence] x [Area] = J/cm2 * cm2 = J)
+
+    # # bit of pint unit magic:
+
+    # # multiply unit pint unit objects
+    
+
+    # # create a quantity from this unit
+    # q = ureg.Quantity(1.0,unit_combined)
+
+    # # simplify
+    # q = q.to_reduced_units()
+
+    # scaling_units = q.magnitude
+    # integral_units_input = str(q.units)
+
+    # print(f"scaling factor during unit simplification from {unit_combined} -> {integral_units_input}: {scaling_units}")
+
+
+    
+    # # scaling factor: units of the integral of the input beam vs function argument
+    # scaling_integral_units = rescale_by_units(scaling_units,integral_units_input, units)     # what have I done!
+
+
+    
+    # print(f'units of integral: {integral_units_input}')
+
+
+    # print(f"pixel area: {pixel_area} in '{integral_units_input}'")
+
+    
+    # integral_input = beam.sum(dim=dims) * pixel_area * scaling_integral_units
+
+    # scaling_integral = value / integral_input
+
+    # beam = beam * scaling_integral
+
+    # # rescale unit to value_target_units
+    # beam = beam * rescale_by_units(1,beam.attrs['units'], target_units)
+    # beam.attrs['units']= target_units
+
+    # # check:
+    # integral_output = beam.sum(dim=dims) * pixel_area * scaling_integral_units
+    # print(f"Integral of the output {integral_output} '{units}'")
+
+    # return beam
 
 
 # ToDo: type hint for xarray
-def set_Energy(beam,
+def set_energy(beam,
     energy,
     unit_energy,
     #unit_Fluence = "J/cm2",
     ):
+
+    """
     
+    """
+
+    # validate dimensions
+    
+    # make truely new instance of beam to not overwrite input object
+    beam = beam.copy(deep=True)
+
     # convert Energy to Joule
-    energy = rescale_by_units(energy, unit_energy, "J")
+    energy = rescale_by_units(energy, unit_energy, 'J')
 
     # get x and y coordinate (checkes that they exists)
     coord_x = beam["x"]
     coord_y = beam["y"]
 
     # get pixel size (also checks equality)
-    pixel_size_x = pixel_size(coord_x)
-    pixel_size_y = pixel_size(coord_x)
+    pixel_size_x = pixel_size_coord(coord_x)
+    pixel_size_y = pixel_size_coord(coord_y)
 
     # convert to 'cm' (checks that coordinate unit needs to be unit of length)
     pixel_size_x = rescale_by_units(pixel_size_x,coord_x.attrs['units'],'cm')
@@ -262,7 +533,48 @@ def set_Energy(beam,
     beam.values  = beam.values * energy / np.sum(beam.values) / pixel_area
 
     # set data array unit
-    beam.attrs['units']='J/cm\u00b2'
+    beam.attrs['units']='J/cm²' #\u00b2'
+
+    return beam
+
+# ToDo: type hint for xarray
+def set_peak_intensity(beam,
+    duration: float,
+    duration_unit: float,
+    name: str = 'Intensity',
+    intensity_unit: str = 'GW/cm²',
+    debug: bool = False,
+    ):
+
+    """calculate peak itensity for gaussian pulse of given duration"""
+
+    # make truely new instance of beam so not overwrite input object
+    beam = beam.copy(deep=True)
+
+    # scaling factor for Fluence to SI (will fail if units are not compatible)
+    scaling_fluence = rescale_by_units(1,beam.attrs['units'],'J/m²', debug=debug)
+
+    # convert duration to SI (will fail if units are not compatible)
+    duration = rescale_by_units(duration, duration_unit, 'second', debug=debug)
+
+    # calculate: sqrt(4 * ln(2) / pi) ≈ 0.939437
+    scaling_fl_2_int = np.sqrt(4 * np.log(2) / np.pi)
+
+    # scale intensity from SI to target intensity units 
+    scaling_intensiy = rescale_by_units(1,'W/m²', intensity_unit, debug=debug)
+
+    # combine all scaling factors
+    scaling_factor = scaling_fluence * scaling_fl_2_int * scaling_intensiy
+
+    if debug:
+        print(f"debugging 'set_peak_intensity': scaling factor: {scaling_factor}")
+
+    # calculate peak intensity
+    beam.values  = beam.values * scaling_factor / duration
+
+    # set attributes
+    beam.name = name
+    beam.attrs['units']=intensity_unit
 
     return beam
 
@@ -287,6 +599,186 @@ def beam_arithmetic(da: xr.DataArray, operation: str, operand: float = None, lab
         da_new.attrs['label'] = label
     
     return da_new
+
+# --- arithmetic between two beams ---
+
+# attributes that describe the operands and are stale for their combination
+_STALE_ATTRS_COMBINE = ('center', 'spread', 'fit_results', 'func_params', 'overlays')
+
+# combine two beams arithmetically, resolving units and checking grids
+def combine_beams(
+    da_1: xr.DataArray,
+    da_2: xr.DataArray,
+    operation: str = '*',
+    target_units: str = None,
+    label: str = None,
+    name: str = None,
+    broadcast: bool = False,
+) -> xr.DataArray:
+    """
+    Combine two beams arithmetically, resolving units and grids.
+
+    Wraps plain xarray arithmetic with the two things it does not do.
+
+    Unit algebra, via `combine_units`: resolves 'W' * '1/cm²' to 'W/cm²'.
+
+    A grid check, via `compare_grids`. Coordinates that disagree otherwise
+    inner-join silently, to a shorter axis or to nothing at all.
+    Question, Claude: Let's discuss this
+
+    Dimensions only one operand carries broadcast, so the separable product
+    I(x, y) * I(t) -> I(x, y, t) is a valid call. Shared dimensions must
+    describe the same sampling points; where they agree only after a unit
+    conversion, da_2 is brought onto the coordinates of da_1.
+
+    To use one component of a complex beam, compose with the component
+    functions rather than passing a flag:
+    `combine_beams(real(e_1), amplitude(e_2), '*')`. They carry their own
+    units, so a phase arrives already in 'rad'.
+
+    A division by zero yields inf rather than raising, since a beam with zero
+    wings is normal. Note `set_statistics` returns a nan centre on data
+    holding inf, so statistics are not carried over onto the result.
+
+    Parameters
+    ----------
+    da_1 : xr.DataArray
+        First operand. Its coordinates define the frame of the result.
+
+    da_2 : xr.DataArray
+        Second operand, brought onto the coordinates of da_1.
+
+    operation : str, default='*'
+        Operator, one of '*', '/', '+', '-'.
+
+    target_units : str, default=None
+        Units for the result. If None, '*' and '/' use the natural
+        combination, ex. 'W' * '1/cm²' -> 'W/cm²', and '+' and '-' use the
+        units of da_1.
+
+    label : str, default=None
+        Legend/title label. If None, only a label both operands agree on
+        survives.
+
+    name : str, default=None
+        Name of the result. If None it is derived from the operand names:
+        two beams of the same name keep it, ex. the separable
+        'Intensity' * 'Intensity' -> 'Intensity', except under '/' where the
+        result is a dimensionless 'Ratio'.
+
+    broadcast : bool, default=False
+        Allow two beams that share no dimension at all to combine into their
+        outer product, ex. the separable I(x, y) * I(t) -> I(x, y, t). Off by
+        default because the accidental case looks identical: a mask built on
+        'x'/'y' against a field on 'k_x'/'k_y' shares nothing either, and
+        silently produces a 4D array instead of a filtered field.
+
+    Returns
+    -------
+    output : xr.DataArray
+        The combined beam, carrying the resolved units and the attributes
+        both operands agree on.
+
+    Examples
+    --------
+    combine_beams(da_1=e_far_field, da_2=mask)
+
+    beam_xyt = combine_beams(
+        da_1=beam_xy,
+        da_2=beam_t,
+        operation='*',
+        label='Pulsed beam',
+    )
+    """
+
+    _VALID_OPERATIONS = ('*', '/', '+', '-')
+
+    # validate the operator
+    if operation not in _VALID_OPERATIONS:
+        raise ValueError(f"operation='{operation}' must be one of {_VALID_OPERATIONS}")
+
+    # compare the grids dimension by dimension, unit aware
+    report = compare_grids(da_1, da_2)
+
+    # two beams sharing no dimension combine into an outer product. That is the
+    # separable construction when it is meant, and a dimension naming mistake
+    # otherwise, ex. a mask on 'x'/'y' against a field on 'k_x'/'k_y'. The two
+    # are indistinguishable from the dimensions alone, so it has to be asked for
+    if not report['shared_dims'] and not broadcast:
+        raise ValueError(
+            f"da_1 {tuple(da_1.dims)} and da_2 {tuple(da_2.dims)} share no dimension, "
+            f"combining them would give the outer product {tuple(da_1.dims) + tuple(da_2.dims)}. "
+            f"Pass broadcast=True if that is intended, ex. a separable I(x, y) * I(t); "
+            f"otherwise the dimension names do not match up."
+        )
+
+    # report the mismatching dimension rather than the whole report
+    for dim, record in report['shared_dims'].items():
+        if record['match'] is False:
+            raise ValueError(
+                f"Shared dimension '{dim}' does not match: {record['reason']}. "
+                f"da_1 has {da_1.sizes[dim]} points in '{da_1[dim].attrs.get('units')}', "
+                f"da_2 has {da_2.sizes[dim]} points in '{da_2[dim].attrs.get('units')}'."
+            )
+
+    # adopt the coordinates of da_1 on every shared dimension. compare_grids has
+    # already confirmed they describe the same points, and rescaling da_2 instead
+    # would leave them differing by ~1e-16 — enough for xarray to inner-join them
+    # to a shorter axis, silently. This also carries the units and long_name of da_1
+    da_2 = da_2.assign_coords({dim: da_1.coords[dim] for dim in report['shared_dims']})
+
+
+    # resolve the units of the result and the factors to apply before combining
+    units_out, scale_1, scale_2 = combine_units(
+        da_1.attrs.get('units'),
+        da_2.attrs.get('units'),
+        operation,
+        target_units,
+    )
+
+    # apply the operation, xarray handles broadcasting, alignment and dtypes
+    da_1 = da_1 * scale_1
+    da_2 = da_2 * scale_2
+    if operation == '*':
+        da_out = da_1 * da_2
+    elif operation == '/':
+        da_out = da_1 / da_2
+    elif operation == '+':
+        da_out = da_1 + da_2
+    elif operation == '-':
+        da_out = da_1 - da_2
+
+    # carry over the attributes the operands agree on: keep a key only one of
+    # them has, drop a key they disagree on
+    attrs = {**da_1.attrs, **da_2.attrs}
+    for key in set(da_1.attrs) & set(da_2.attrs):
+        if not np.array_equal(da_1.attrs[key], da_2.attrs[key]):
+            attrs.pop(key)
+
+    # drop what described the operands rather than the result
+    for key in _STALE_ATTRS_COMBINE:
+        attrs.pop(key, None)
+
+    # the resolved units win over anything the operands agreed on
+    attrs['units'] = units_out
+    da_out.attrs = attrs
+
+    # derive a name unless one is given: same-named beams keep the name,
+    # dividing two of them gives a dimensionless ratio
+    # Comment, Claude: Int +/- Int -> Int, Int * Int -> Int * Int or Int2 (needs user to set name), Int / Int -> Ratio
+    if name is None:
+        if da_1.name == da_2.name:
+            name = 'Ratio' if operation == '/' else da_1.name
+        elif da_1.name is not None and da_2.name is not None:
+            name = f'{da_1.name} {operation} {da_2.name}'
+    da_out.name = name
+
+    # set the label if one is given
+    if label is not None:
+        da_out.attrs['label'] = label
+
+    return da_out
+
 
 if __name__ == "__main__":
     import laser_beam as lb
@@ -314,7 +806,7 @@ if __name__ == "__main__":
     # make cross section
     beam_lineout = cross_section(beam, 
         y = (-1,1,'mm'),
-        label = 'Lineout Gauss',
+        label = 'Lineout: Gauss',
     )
 
 
@@ -324,14 +816,16 @@ if __name__ == "__main__":
     lb.plot_2D(beam,
         ax = ax[0],
         plot_unit_x='cm',
-        plot_unit_z='mm²',
     )
     lb.plot_2D(beam_cropped,
         ax = ax[1],
         plot_unit_y='cm',
+        plot_unit_z='W/inch²',
+        #plot_unit_z='W inch^-3'
     )
     lb.plot_1D(beam_lineout,
         ax = ax[2],
+        y_plot_units='W/mm²',
         legend_show=False,
     )
 
