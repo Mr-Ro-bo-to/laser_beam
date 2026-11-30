@@ -3,7 +3,7 @@
 Working document. Living reference for the design decisions, the function inventory, the
 known problems and the open ToDos. Update it as things change.
 
-Last updated: 2026-10-14
+Last updated: 2026-11-06
 
 
 ## 1. What this is
@@ -85,8 +85,8 @@ this machine (cp1250) cannot even print `'ω'` without `PYTHONIOENCODING=utf-8`.
 
 - data: `units`, `label` (legend/title), optional `long_name`, `plot_style`, `overlays`,
   `fit_results`, `func_params`
-- coordinates: `units`, `long_name`, optional `center`/`spread` (from `set_statistics`),
-  optional `rec_dim`/`rec_units`/`rec_long_name` (override what an FFT names the
+- coordinates: `units`, `long_name`, optional `center`/`spread` (from `set_statistics`,
+  numeric coordinates only — a datetime `timestamp` is skipped), optional `rec_dim`/`rec_units`/`rec_long_name` (override what an FFT names the
   reciprocal axis)
 
 ### 2.5 The FFT is a baseband transform
@@ -294,13 +294,43 @@ One module per data source, all re-exported through `io/__init__.py` as `lb.<nam
   `data` blocks in column A), one DataArray per value column. Replaced the old
   `load_table_to_*` / `flat_dict_*` family, which was removed together with its excel
   writer (see ToDo → Library for `save_excel`).
-- `io_archiver.py`: `find_archiver_channels`, `load_pv_from_archiver`
+- `io_archiver.py`: `find_archiver_channels`, `load_archiver_pv` — one scalar PV live from
+  the Phoebus JSON archive proxy, between `start` and `stop`. Same time convention as
+  `load_ophir_meter_log`: dim `t` in seconds (0 at `start`), clock time as the datetime64
+  coordinate `timestamp` (local, timezone naive). The archive adds the nearest stored
+  sample on each side of the window, so `t` can start far below 0. `units` from the
+  archive metadata unless given (relabel only, no conversion); `count=` asks the server
+  for decimated samples with `minimum` / `maximum` coordinates. Both loaders take full
+  channel names only (case ignored, no short names: a script always names its PV, and a
+  new archived channel cannot make a name ambiguous); `find_archiver_channels('*pm91*')`
+  looks names up. One channel per call
+  (several PVs: one call each, in the script). Re-zeroing `t` is done in the script.
+  `load_archiver_export` — one channel of a CSS Data Browser export (TAB-delimited txt),
+  same output; `t` = 0 at the header's `Start Time`, `channel=None` takes the only one
+  (full channel name otherwise), `#N/A` rows dropped, `units` passed in (the
+  export has none). Checked 23.10.2026: a one-channel export and `load_archiver_pv` over
+  the same window give identical samples, timestamps and values. Caveat: a multi-channel
+  export merges all channels onto one time axis and repeats each channel's last value
+  at the other channels' timestamps, so an on-change channel gets extra, repeated samples
+  (load one channel per export, or use `load_archiver_pv`).
 - `io_camera_archiver.py`: `list_camera_images_in_archiver`, `find_camera_image_in_archiver`,
   `load_camera_image_from_archiver` — camera frames from the image archive on `T:`, by
   camera name and time. Camera details (full scale, pixel size, ...) come from
   `io/config/camera_config.json`, which is private and has to move out of the library
   before publishing. The png reading is very similar to the `eli_camera` case of
   `load_image_as_dataarray`; unifying the two is open (see section 6).
+- `io_ophir.py`: `load_ophir_meter_log` — one channel of an Ophir power / energy meter log
+  (StarLab compatible .txt, ex. Centauri) along `t` (`long_name` 'Time'): seconds from the
+  first pulse in `'s'`, or datetimes with `absolute_time=True`. Units, sensor, settings
+  and the meter's statistics come from the header. Ophir camera files (bgData) are still
+  in `io_image.py`.
+  `load_ophir_profiler_log` — Ophir beam profiler log (BeamGage results .csv), dict
+  name -> DataArray along `t`, one per column (ex. 'Total', 'Centroid_X', 'D4σX'), same
+  layout as `load_excel`. Units from the last word of the header (`PROFILER_UNITS`),
+  same `absolute_time` switch as `load_ophir_meter_log`.
+- `io_netcdf.py`: `save_da`, `load_da` — lb's own file format, any DataArray / Dataset to
+  NetCDF4 (h5netcdf) and back, attributes and complex data kept, always compressed.
+  Details in the module docstring. Test: `tests/io/save_load_da/`.
 
 ### units.py
 Empty (contains no functions). The unit registry lives in `utils.py` and `__init__.py`.
@@ -461,6 +491,47 @@ itself.
 - [ ] Move the helpers from `tests/test_propagation/test_spectrum_to_time.py` into the
       library once they settle: `combine_amplitude_phase` (A·exp(iφ), complex, unit-checked
       phase), `fwhm_1D(beam, coord=None)`, and possibly `spectrum_2_time`.
+      For `fwhm_1D` (04.11.2026): it takes the outermost samples above half maximum, so on
+      measured data a noise spike above 50% away from the peak widens the result. The
+      inline version in `scripts/2026_OceanOptics_Spectrum/2026_OceanOptics_Spectrum.py`
+      walks outward from the peak to the first sample below half instead; take that
+      behaviour when moving it. Return the two crossings as well, so they can be drawn.
+- [ ] `find_peak(beam, coord=None)` next to `fwhm_1D`: peak position and value of a 1D
+      beam. Trivial on a smooth beam (`idxmax`), but on measured data the maximum is a
+      single noisy sample — so either run it on a smoothed beam (`smooth` below) or fit the
+      top. Same family, also prototyped in the spectrum script: `centroid(beam, threshold)`,
+      the intensity weighted mean above `threshold * peak`, so the background (thousands of
+      samples around zero) stays out of the weighting.
+      FWHM, peak and centroid could be generalized to N dims, two readings:
+      - along one dim, kept per the others, like an xarray reduction: `fwhm(beam, dim='t')`
+        on `I(z, t)` returns the pulse duration over `z` as a DataArray along `z`. Probably
+        the more useful one (propagation scans, spectra over time, M² stacks).
+      - per dim through the peak: the peak position as one coordinate per dim, the FWHM as
+        lineouts through it, ex. `x` and `y` width of a 2D beam image.
+      Decide before moving `fwhm_1D`, so the name and signature don't have to change twice.
+- [ ] `smooth(beam, **dim_kernel)` in `process.py`, same interface as `add_noise`:
+      `smooth(da, wavelength=(0.2, 'nm'))`, `smooth(beam, x=(1, 'mm'), y=(1, 'mm'))`,
+      kernel size as value-unit pair per dimension, dims not named are not smoothed.
+      Prototype inline in `scripts/2026_OceanOptics_Spectrum/2026_OceanOptics_Spectrum.py`.
+      The catch is non-uniform grids: `scipy.ndimage.gaussian_filter` works in pixel
+      indices, and `pixel_size_coord` raises on a non-uniform axis — a spectrometer's
+      wavelength grid is one (HR4000: spacing 0.053 → 0.039 nm over the detector).
+      Plan, discussed 04.11.2026:
+      - uniform axis: `gaussian_filter`, sigma in pixels, as `add_noise`
+      - non-uniform axis: weighted average with the weights from the real coordinate
+        distances, `y_s(x_i) = Σ_j w_ij y_j / Σ_j w_ij`, `w_ij = exp(-(x_i - x_j)² / 2σ²)`.
+        Exact everywhere, no resampling. Limit the sum to ±4σ around each point, the full
+        N×N weight matrix is fine for one spectrum but not for an image.
+      Open: sigma (as `add_noise`) or FWHM (as the script, easier to compare with a spectral
+      width); multi-dim from the start or 1D first.
+- [ ] Axis offset for the `create_beam_*` functions (`create_beam_1D`, `create_beam_xy`,
+      `create_beam_2D`), ex. `axis_offset` / `axis_1_offset`, `axis_2_offset`. The axis is
+      always centred at 0 (`axis = pixelsize * (arange(N) - (N-1)/2)`), so a beam on an
+      absolute axis (wavelength around 1031 nm, a stage position) needs the coordinate
+      shifted afterwards. `x0` in `func_params` only moves the function, not the axis:
+      `x0=1031` on a ±10 nm axis gives an empty beam. With the offset, `x0` and the axis
+      centre can both be set in one call. Came up 04.11.2026 in
+      `scripts/2026_OceanOptics_Spectrum/test_ftl.py` (Gaussian spectrum to check the FTL).
 - [x] Move `make_pulsed_beam` from `tests/test_propagation/test_propagation_nonlinear.py`
       into `create.py`. It builds `E(x, y, omega)` on an absolute frequency axis from a
       spatial and a temporal intensity profile — the step every pulsed-beam script
@@ -507,20 +578,19 @@ itself.
       format (`header` / `columns` / `data`), so a sheet round-trips through `load_excel`.
       Replaces the removed `flat_dict_to_excel`. Needed by the planned streamlit table
       block ("save as Excel" / template download).
-- [ ] `load_archiver_to_dataset()` into `io.py`: a control system archive export (CSS Data
-      Browser, TAB-delimited) into a Dataset — one variable per channel, elapsed seconds as
-      the dimension, absolute timestamps as a `timestamp` coordinate, `#N/A` as NaN, header
-      (time span, channels, source) into `attrs`. The archiver stores no units, so they are
-      passed in. Written and in use in `scripts/2026_09_SHG_heating`.
-- [ ] `load_archiver_pv()` into `io.py`: pull a PV straight from the archiver instead of
-      going through a hand-made CSS Data Browser export. Channel name and a time window in,
-      the same shape out as `load_archiver_to_dataset()` — elapsed seconds as the dimension,
-      absolute times as a `timestamp` coordinate, `units` passed in because the archive
-      stores none. Open: the access route (archiver appliance REST/JSON vs reading the store
-      directly), whether one call takes one channel or a list of them onto a common time
-      axis, and what to do about the raw sampling — archived channels are logged on change,
-      so the returned axis is non-uniform (fine per §2.2, but the two loaders should agree on
-      whether they resample).
+- [ ] `load_ophir_meter_log`, `load_ophir_profiler_log`: drop `absolute_time`, always `t` in seconds plus a `timestamp`
+      coordinate, as `load_archiver_pv`.
+- [ ] `load_femtoeasy_frog` into `io/io_femtoeasy.py`: FemtoEasy SHG-FROG retrieval export
+      as a Dataset (dims `t`, `omega`, `omega_shg`). Local version, two identical copies:
+      `scripts/2026_FemtoEasy_FROG/io_femtoeasy.py` and `scripts/2026 MP paper/FROG/`,
+      open points in their `ToDo.md`. When moving: rebuild the axes as exact
+      `linspace(first, last, N)`. The grid is uniform, but the .csv rounds each value to
+      5 decimals, so the steps scatter by ~4e-8 relative and `pixel_size_coord`
+      (rtol 1e-9) raises "not uniformly spaced" in `normalize` / `integrate`. Worked
+      around in `scripts/2026 MP paper/Peak Intensity` (25.11.2026).
+- [ ] Local cache for archived PVs (the archive is outside our control). Prototype
+      `load_archiver_pv_cached` in `scripts/2026_11 MP thermal focus drift/helper.py`,
+      move into `io_archiver.py` once proven.
 - [ ] `load_archiver_image()` into `io.py`: load a camera frame out of the archive by camera
       name and timestamp. Frames are written continuously into a nested folder tree
       (day / hour / minute / ...), so the function's real job is resolving name + timestamp
@@ -537,6 +607,29 @@ itself.
       (P = C · dT/dt, adiabatic), extend the label, write the derived numbers back into
       `fit_results`, and attach a rectangle overlay marking the fitted window. Prototype in
       `scripts/2026_09_SHG_heating`.
+- [ ] Decide a variable naming convention for a DataArray with units (`attrs['units']` on
+      data and coords, which nearly all lb functions need) vs a plain xarray DataArray.
+      Today it is mixed: `da`, `beam`, `data`. Options discussed (23.10.2026): `da` for
+      plain and `da_u` / `uda` / `dau` / `qty` for "with units"; caveat, lb suffixes already
+      mean domain (`beam_t`, `beam_w`), number (`da_1`) or derived (`x_fit`). Could go with
+      a type alias for signatures (`LbArray = xr.DataArray`) and a small check function
+      (`check_units(da)`) that names the missing `units`. Write the rule into CLAUDE.md.
+- [ ] Unify the `dataarray` vs `da` naming in function names. `save_da` / `load_da`
+      (`io/io_netcdf.py`, 06.11.2026) use the short form, to hide the xarray architecture
+      from the user; older io functions spell it out (`save_dataarray_as_png`,
+      `load_image_as_dataarray`, `load_bgdata_ophir_as_dataarray`). Pick one and rename.
+- [ ] Decide `da` vs `ds` in function names. `save_da` / `load_da` accept both a
+      DataArray and a Dataset (`load_da` returns whichever was saved), so the name says
+      less than the function does. Options: keep one name for both, or a `_ds` pair.
+      Belongs to the same decision as the naming convention above.
+- [ ] Unify the path argument of the io functions to one argument `file` (str or Path),
+      as pandas / xarray do; the caller joins folders with `pathlib` (`folder / 'beam'`).
+      Today it is spelled six ways: `file` (newer loaders, `save_da` / `load_da`),
+      `file_name` + `folder` (`save_dataarray_as_png`, `load_image_as_dataarray`),
+      `filepath` (`load_bgdata_ophir_as_dataarray`), `file_path`
+      (`load_camera_image_from_file`), `path` (`load_excel`), `file_in` / `file_out`
+      (`ocean_optics_spectrum_to_xlsx`). Drop `folder`: with both, every function has to
+      define what a full path plus a folder means. Scripts call these, migrate the callers.
 
 ### Plotting
 - [ ] `plot_result()` — one function that takes the `propagate_nonlinear` diagnostics
@@ -557,6 +650,10 @@ itself.
 - [ ] Settle the `long_name` style: plain unicode (`'ω'`, `'λ'`) vs mathtext (`'$k_x$'`,
       `'$\theta_x$'`) — currently mixed.
 - [ ] Secondary axis on a plot (e.g. λ on top, ω on the bottom).
+- [ ] Double y axis in `plot_1D`, e.g. `secondary_y=True`: create or reuse `ax.twinx()`,
+      plot there and merge both legends into one. Plotting on a hand-made `ax.twinx()`
+      already works, the unit and label stamping is per axes; only the merged legend is
+      missing. 
 - [ ] `draw_rect` freezes the span of an x-only overlay: with no y dim given it takes
       `ax.get_ylim()` at draw time and bakes it into a `Rectangle`, so the overlay reaches
       the full height only if its beam is plotted last. Use an axvspan-like y transform
@@ -573,6 +670,28 @@ itself.
       all-or-nothing per axes. Cheap route until then: a `FuncFormatter` on the elapsed
       seconds axis. Elapsed time stays the dimension either way, the fits need a float
       axis (same split as `omega` / `wavelength`, §2.1).
+- [ ] Unit handling policy for plot unit conversion (started and reverted 23.10.2026).
+      Found:
+      - `rescale_coord_by_units` / `rescale_beam_by_units` (`utils.py`) `print` and skip
+        both for missing units and for incompatible units (`try/except Exception`), while
+        `rescale_by_units` raises `ValueError`. `plot_1D` uses the helper for x but calls
+        `rescale_by_units` directly for y, so a wrong x unit plots on, a wrong y unit raises.
+      - `plot_1D` labels with the *requested* unit, not the one achieved: `x_plot_units='mm'`
+        on `t` in `'s'` plots seconds labelled `Time (mm)`; `x_plot_units='h'` on a datetime
+        `t` labels `Time (h)`. `plot_2D` labels from the coord after conversion, so it is
+        always right.
+      - `rescale_beam_by_units` writes `beam.values` in place, modifying the caller's array
+        (`plot_2D` happens to copy first).
+      - Argument names differ: `x_plot_units` / `y_plot_units` (1D) vs `plot_unit_x` /
+        `plot_unit_y` / `plot_unit_z` (2D).
+      Plan, step by step: (1) helpers warn (`RuntimeWarning`) on missing units, let the
+      `ValueError` of `rescale_by_units` through on incompatible units, copy instead of
+      writing in place; (2) `plot_1D` y through `rescale_beam_by_units`, label and
+      `ax._target_x_units` from the units after conversion; (3) same check for
+      `visualize_plotly.py`, which uses the same helpers; (4) unify the argument names,
+      maybe with aliases. Risk: scripts passing an incompatible unit today (print only)
+      will raise. Workaround in use: `scripts/2026_Ophir_Power_Meter/script_load_ophir_power_meter.py`
+      passes `x_plot_units='h'` only for relative time (`load_ophir_meter_log`).
 
 ### Frontend (streamlit_lib)
 
@@ -625,6 +744,24 @@ Only the loaders belong in `laser_beam`; the widgets stay over there.
       coordinate has to be regenerated on the new axis, not copied.
 
 ### Infrastructure
+- File prefixes in `tests/`, by purpose (decided 06.11.2026):
+
+  | prefix | purpose | form |
+  |---|---|---|
+  | `test_` | library tests, automated | asserts, no plots, fast; `def test_*()` functions plus `if __name__ == '__main__':` calling them, so the file runs as a script now and under pytest later |
+  | `validate_` | physics: numerical vs analytical | figures and a tolerance check, may be slow |
+  | `benchmark_` | performance | timings and sizes, no pass/fail |
+  | `example_` | how to use a function, for users | readable, plots welcome |
+  | `dev_` | try-outs while writing a function | temporary, may break |
+
+  Only `test_` files may be collected by pytest, so a plotting demo must never be named
+  `test_`. Everything stays in `tests/` for now, sorted by module / function folders.
+- [ ] Review `tests/` and adjust the file prefixes to the table above. Many demos and
+      validations are named `test_` today. Also: the duplicate `test_visualization/` vs
+      `test_visualize/`, and folder names with and without a `test_` prefix (`io/`,
+      `process/` vs `test_analyse/`, `test_create/`).
+- [ ] Move the `example_` files into a separate top-level `examples/` folder, where users
+      look for them; tests, validations and benchmarks stay in `tests/`.
 - [ ] Tests are standalone scripts that call `plt.show()`. Run them with
       `MPLBACKEND=Agg` for a non-interactive check, and `PYTHONIOENCODING=utf-8` on
       Windows for unicode output. Consider converting the numeric checks to `pytest`

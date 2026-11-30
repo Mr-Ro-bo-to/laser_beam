@@ -1227,7 +1227,11 @@ def set_statistics(da: xr.DataArray) -> xr.DataArray:
     for coord_name in da.coords:
         # 1. Get the coordinate as a DataArray (not .values)
         coord = da[coord_name]
-        
+
+        # skip non-numeric coordinates, ex. a datetime 'timestamp' (Claude, 23.10.2026)
+        if not np.issubdtype(coord.dtype, np.number):
+            continue
+
         # 2. Alignment: Ensure coord has the same dimensions as the data
         # This allows (data * coord) to work regardless of dimensionality
         weighted_coord = da * coord

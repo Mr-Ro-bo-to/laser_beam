@@ -16,4 +16,5 @@ dependencies = [
     "pandas",
     "openpyxl",
     "h5py",
+    "h5netcdf",
 ]

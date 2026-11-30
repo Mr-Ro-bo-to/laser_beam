@@ -597,7 +597,6 @@ def propagate(beam: xr.DataArray, distance: xr.DataArray, label = None, paraxial
             raise TypeError("distance_da must be an xr.DataArray")
 
     k_x = beam.coords['k_x']
-    print(k_x)
     k_y = beam.coords['k_y']
     wl = beam.coords['wavelength']
 

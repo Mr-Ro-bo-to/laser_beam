@@ -103,7 +103,7 @@ def find_camera_image_in_archiver(
         tolerance='100ms',
     )
     """
-    # TODO: validate camera name (e.g. accept short names like 'pl2-c08', as load_pv_from_archiver does)
+    # TODO: validate camera name (e.g. accept short names like 'pl2-c08', as load_archiver_pv does)
 
     # convert the wanted time to UTC, because the folders are in UTC
     time_utc = to_utc_timestamp(time)
@@ -491,7 +491,7 @@ def list_camera_images_in_archiver(
     if stop_utc is None and len(file_paths) == 0:
         raise FileNotFoundError(f"No images found in '{folders[0]}'.")
 
-    # convert epoch ns to local, timezone naive times (as load_pv_from_archiver)
+    # convert epoch ns to local, timezone naive times (as load_archiver_pv)
     shot_times = pd.to_datetime(shot_times_ns, unit='ns', utc=True)
     shot_times = shot_times.tz_convert(LOCAL_TIMEZONE).tz_localize(None)
 
