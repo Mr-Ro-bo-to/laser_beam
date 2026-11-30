@@ -4,6 +4,39 @@
 - Prefer plain, boring Python over compact or "elegant" idioms. Fewer lines is not the goal; fewer things to figure out is.
 
 
+## Project
+- `laser_beam` is my personal processing, modeling and visualization library. It is private: not shared, not commercial.
+- Keep code minimalistic, simple and easily readable.
+- When writing scripts, use the `laser_beam` library wherever possible.
+  - If a needed method doesn't exist, stop and ask: we decide together whether to write a local temporary version in the script or add the method to the library.
+
+
+## Module layout
+- Published (public) functions at the top of a module.
+- Internal/helper functions at the bottom.
+
+
+## Marking code Claude wrote
+- Mark both scripts and functions you wrote.
+  - Scripts: in the module docstring at the top of the file.
+  - Functions: in the docstring, after the summary/description.
+- Format:
+    Author: Claude
+    Date: dd.mm.yyyy
+
+
+## Interaction
+- At the start of a task, ask me how much I want to contribute:
+  1. You do it all — no discussion, no contribution from me.
+  2. We discuss first, then you implement.
+  3. We discuss first, then I implement.
+- Discussion style (options 2 and 3):
+  - Start with layout strategy / architecture: explain it, lay out the options, and let us discuss before any code. Then prompt me to begin.
+  - Do the same for each method: discuss and explain first, then prompt me to begin.
+  - This lets me understand the project and give feedback early.
+  - After each step is completed, ask for my feedback before moving on to the next step.
+
+
 ## Readability rules
 - Prioritize readability over one-liners: write explicit, multi-line `for` loops and `if`/`elif`/`else` blocks by default.
 - Avoid dense inline expressions, e.g. a ternary inside a comprehension: `[A if cond else B for x in items]`.
@@ -35,6 +68,9 @@ def template(arg_1:float, arg_2:str='Label') -> float:
     Short summary line.
 
     Longer description if needed.
+
+    Author: Claude
+    Date: dd.mm.yyyy
 
     Parameters
     ----------
