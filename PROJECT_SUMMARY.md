@@ -183,7 +183,7 @@ FWHM.
 
 ### create.py — beam construction
 - exposed: `create_beam_1D`, `create_beam_xy`, `create_beam_2D`, `make_pulsed_beam`,
-  `add_noise`, `get_da_coord_dict`
+  `get_da_coord_dict`
 - `create_beam_xy` always names its dimensions `x`/`y` — that is what it is for. A beam on
   any other axis needs `create_beam_2D`, which takes `dim_1`/`dim_2` (`create_beam_1D`
   takes `dim`). This matters more than it looks: `combine_beams` matches dimensions **by
@@ -202,7 +202,7 @@ FWHM.
 
 ### process.py — manipulation
 - exposed: `crop`, `cross_section`, `set_energy`, `set_peak_intensity`,
-  `beam_arithmetic`, `combine_beams`; internal `_STALE_ATTRS_PAIR`
+  `beam_arithmetic`, `combine_beams`, `smooth`, `add_noise`; internal `_STALE_ATTRS_PAIR`
 - `combine_beams(da_1, da_2, operation, target_units, label, name, broadcast)` replaces
   the old `da_arithmetic_pair`. Operators are the symbols `'*'`, `'/'`, `'+'`, `'-'`; the
   word spellings are gone. It wraps plain xarray arithmetic with the two things xarray
@@ -509,21 +509,37 @@ itself.
       - per dim through the peak: the peak position as one coordinate per dim, the FWHM as
         lineouts through it, ex. `x` and `y` width of a 2D beam image.
       Decide before moving `fwhm_1D`, so the name and signature don't have to change twice.
-- [ ] `smooth(beam, **dim_kernel)` in `process.py`, same interface as `add_noise`:
-      `smooth(da, wavelength=(0.2, 'nm'))`, `smooth(beam, x=(1, 'mm'), y=(1, 'mm'))`,
-      kernel size as value-unit pair per dimension, dims not named are not smoothed.
-      Prototype inline in `scripts/2026_OceanOptics_Spectrum/2026_OceanOptics_Spectrum.py`.
-      The catch is non-uniform grids: `scipy.ndimage.gaussian_filter` works in pixel
-      indices, and `pixel_size_coord` raises on a non-uniform axis — a spectrometer's
-      wavelength grid is one (HR4000: spacing 0.053 → 0.039 nm over the detector).
-      Plan, discussed 04.11.2026:
-      - uniform axis: `gaussian_filter`, sigma in pixels, as `add_noise`
-      - non-uniform axis: weighted average with the weights from the real coordinate
-        distances, `y_s(x_i) = Σ_j w_ij y_j / Σ_j w_ij`, `w_ij = exp(-(x_i - x_j)² / 2σ²)`.
-        Exact everywhere, no resampling. Limit the sum to ±4σ around each point, the full
-        N×N weight matrix is fine for one spectrum but not for an image.
-      Open: sigma (as `add_noise`) or FWHM (as the script, easier to compare with a spectral
-      width); multi-dim from the start or 1D first.
+- [x] `smooth(beam, label, type, **dim_smoothing_width)` in `process.py`, uniform grids,
+      multi-dim. Landed 30.11.2026. `type='gaussian'` (default, `gaussian_filter`) or
+      `'boxcar'` (`uniform_filter`, window rounded up to an odd number of pixels so it stays
+      centred). Decided 30.11.2026: the width is the **FWHM of the kernel** for both types,
+      and `add_noise` switched its grain size from sigma to FWHM as well (it was only ever
+      used for illustration). Unknown dimension names now raise in both.
+      `mode='reflect'` (default) is passed straight to scipy, also as one mode per dim;
+      scipy validates it (vague message, accepted to avoid a second list of modes).
+- [ ] `cval` for `smooth`, the padding value for `mode='constant'` (today scipy's 0 is
+      always used). Give it units: a value-unit pair, ex. `cval=(0.05, 'W/cm²')`, converted
+      to the beam's units before it is passed on, so the caller does not have to know what
+      units the beam is stored in. A plain number would be read in the beam's units.
+      Use case: a beam on a known non-zero background (camera offset) clipped at the frame
+      edge. Alternative without `cval`: subtract the background, then `mode='constant'`.
+- [ ] A general value-unit pair type, shared by the whole library. Today it is ad hoc:
+      `ValUnit = tuple[float, str]` sits in `process.py` (used by `smooth`, `add_noise`),
+      `crop` / `cross_section` take `(min, max, 'unit')` ranges, and each function converts
+      with `rescale_by_units` itself. Idea: the type aliases (`ValUnit`, a range variant) in
+      `utils.py`, plus one helper that turns a pair into a number in given target units and
+      raises a clear error on a malformed pair (ex. a bare number, or the unit missing).
+      Several call sites already, so a shared helper is justified here. Open: plain tuples
+      (simple to type) vs a pint `Quantity` (`1 * ureg.mm`), and whether a bare number
+      should mean "already in the beam's/coordinate's units".
+- [ ] `smooth` on non-uniform axes. `scipy.ndimage` filters work in pixel indices, and
+      `pixel_size_coord` raises on a non-uniform axis — a spectrometer's wavelength grid is
+      one (HR4000: spacing 0.053 → 0.039 nm over the detector). Prototype inline in
+      `scripts/2026_OceanOptics_Spectrum/2026_OceanOptics_Spectrum.py`.
+      Plan, discussed 04.11.2026: weighted average with the weights from the real coordinate
+      distances, `y_s(x_i) = Σ_j w_ij y_j / Σ_j w_ij`, `w_ij = exp(-(x_i - x_j)² / 2σ²)`.
+      Exact everywhere, no resampling. Limit the sum to ±4σ around each point, the full
+      N×N weight matrix is fine for one spectrum but not for an image.
 - [ ] Axis offset for the `create_beam_*` functions (`create_beam_1D`, `create_beam_xy`,
       `create_beam_2D`), ex. `axis_offset` / `axis_1_offset`, `axis_2_offset`. The axis is
       always centred at 0 (`axis = pixelsize * (arange(N) - (N-1)/2)`), so a beam on an

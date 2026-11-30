@@ -4,9 +4,6 @@ Docstring for laser_beam.create
 import numpy as np
 import xarray as xr
 
-
-from scipy.ndimage import gaussian_filter
-
 # import all functions from all modules in laser_beam
 from laser_beam.utils import gauss_2D, supergauss_round_2D, supergauss_square_2D, square_2D, ellipse_2D, serrated_aperture, squircle_2D
 from laser_beam.utils import gauss_1D, supergauss_1D, tophat_1D, sinusoid_1D, hyperbola_1D, poly_1D
@@ -22,7 +19,6 @@ from laser_beam.propagate import Int_to_Efield, fft_1d
 
 __all__ = ['create_beam_1D','create_beam_xy','create_beam_2D',
            'make_pulsed_beam',
-           'add_noise',
            'get_da_coord_dict',
            ]
 
@@ -355,90 +351,6 @@ def make_pulsed_beam(
     return output
 
 
-ValUnit = tuple[float, str]  # (size, unit)
-
-# add noice
-def add_noise(
-    beam: xr.DataArray,
-    label: str = None,
-    amplitude: float = 0.1,
-    amplitude_type: str = "relative",
-    **dim_grain_size, #: ValUnit
-    ) -> xr.DataArray:
-    """
-    return new 'noisy' dataarray (beam)
-
-    Parameters:
-        da (xr.Datarray): Input beam to derive shape and pixel size
-        amplitude (float): Amplitude of the noise
-        amplitude_type (str): "absolute" for same noise level everywhere, "relative" for noise relative to the input beam's intensity
-        dim_grain_size (ValUnit=[float, string], optional): ex.: x=(2, 'cm') for each dimension, Grain size as value unit pair, defaults to pixel size 
-
-    Returns:
-        da: New da with noise added
-
-    Example:
-        beam_noise = add_noise(beam, x=(1, 'mm'), y=(1,'mm'))
-        beam_noise = add_noise(beam, x=(1, 'mm'), f=(5,'THz'))
-    """
-
-    # validation:
-    if amplitude_type not in {"absolute", "relative"}:
-        raise ValueError(f"Amplitude type '{amplitude_type}' not supported")
-
-    # grain size: Build sigma list aligned to da.dims
-    sigmas = []
-    for dim in beam.dims:
-        if dim not in dim_grain_size:
-            sigmas.append(0)  # no filtering for unspecified dims
-        else:
-            size, unit = dim_grain_size[dim]
-            if size < 0:
-                raise ValueError(f"Grain size must be positive for dim '{dim}', got {size}")
-            
-            # convert to coordinate units
-            size = rescale_by_units(size, unit, beam[dim].attrs.get('units'))
-            
-            # get pixel size
-            pixel_size = pixel_size_coord(beam.coords[dim])
-
-            # normalize to pixel size
-            size_px = size / pixel_size
-
-            # add to grain size array
-            sigmas.append(size_px)
-
-    # noise
-    noise = np.random.normal(0, 1, beam.shape)
-
-    # add noise (does nothing with sigma=0, 'white' noise)
-    noise = gaussian_filter(noise, sigma=sigmas)
-
-    # Normalize back to std = 1 (after gaussian filter)
-    noise_std = np.std(noise)
-    if noise_std != 0: # catch devision by 0
-        noise = noise / np.std(noise)
-
-    # Determine amplitude
-    if amplitude_type == "absolute":
-        noise = noise * amplitude
-    elif amplitude_type == "relative":
-        # Check what to do if values < 0 (fringe case)
-        amplitude_envelope = amplitude * beam.values / beam.values.max()
-        noise = noise * amplitude_envelope
-
-    # copy beam instance (get all attributes and coordinates)
-    beam_new = beam.copy()
-
-    # reasign values
-    beam_new.values = beam.values + noise
-
-    # add label if set
-    # set label of new beam
-    if label is not None:
-        beam_new.attrs["label"] = label
-
-    return beam_new
 # --- helper fcts
 
 # get coordinate info as dictionary, more readable, 

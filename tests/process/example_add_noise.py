@@ -49,9 +49,17 @@ noisy_b1 = lb.add_noise(
     beam_b,
     label = 'Noise 1',
     x=(0.1,'inch'),
-    y=(2000,'GHz'),
+    Frequency=(2000,'GHz'),
 )
 
+noisy_b2 = lb.add_noise(
+    beam_b,
+    label = 'Noise 2',
+    amplitude=0.2,
+    amplitude_type='absolute',
+    #x=(0.1,'inch'),
+    Frequency=(2000,'GHz'),
+)
 
 # plotting
 fig, ax = plt.subplots(2, 3,figsize=(12,8))
@@ -77,6 +85,13 @@ lb.plot_2D(
     noisy_b1,
     aspect_match=False,
     ax=ax[1,1])
+ax[1,1].set_box_aspect(1)  # Height equals width visually
+
+lb.plot_2D(
+    noisy_b2,
+    aspect_match=False,
+    ax=ax[1,2])
+ax[1,2].set_box_aspect(1)  # Height equals width visually
 
 plt.tight_layout()
 plt.show()

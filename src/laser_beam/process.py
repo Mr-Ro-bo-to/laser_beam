@@ -4,6 +4,7 @@ import warnings
 import numpy as np
 import pint
 import xarray as xr
+from scipy.ndimage import gaussian_filter, uniform_filter
 
 from laser_beam.units import ureg
 from laser_beam.utils import rescale_by_units, pixel_size_coord, set_statistics
@@ -17,6 +18,7 @@ __all__ = [
     'combine_beams',
     'integrate', 'normalize',
     'set_energy', 'set_peak_intensity',
+    'smooth', 'add_noise',
     ]
 
 # crop laser beam along given dimensions and ranges
@@ -778,6 +780,260 @@ def combine_beams(
         da_out.attrs['label'] = label
 
     return da_out
+
+
+ValUnit = tuple[float, str]  # (size, unit)
+
+# smooth beam along given dimensions with a boxcar or gaussian kernel
+def smooth(
+    beam: xr.DataArray,
+    label: str = None,
+    type: str = 'gaussian',
+    mode: str = 'reflect',
+    **dim_smoothing_width,
+) -> xr.DataArray:
+    """
+    Smooth the beam along the given dimensions.
+
+    The width is the FWHM of the smoothing kernel for both filter types, so
+    the same width smooths by a comparable amount whichever type is used.
+    Dimensions not named are not smoothed. Works on uniform grids only:
+    pixel_size_coord raises on a non-uniform axis, ex. a spectrometer's
+    wavelength grid.
+
+    Parameters
+    ----------
+    beam : xr.DataArray
+        Input beam.
+
+    label : str, default=None
+        Legend/title label of the smoothed beam. If None, the label is kept.
+
+    type : str, default='gaussian'
+        Filter type:
+        'gaussian' : gaussian kernel, sigma = FWHM / 2.355
+        'boxcar'   : sliding average, window rounded up to an odd number of
+                     pixels so it stays centred
+
+    mode : str or list of str, default='reflect'
+        What the kernel sees beyond the edge, passed on to scipy.ndimage
+        (see the gaussian_filter docs). For an edge 'a b c d':
+        'reflect'  : d c b a | a b c d   mirror, keeps the sum
+        'mirror'   : d c b | a b c d     mirror without the edge pixel
+        'nearest'  : a a a a | a b c d   edge pixel extended
+        'constant' : 0 0 0 0 | a b c d   zeros, energy leaks out
+        'wrap'     : a b c d | a b c d   periodic
+        A list sets one mode per dimension, in the order of beam.dims.
+
+    **dim_smoothing_width : ValUnit
+        FWHM of the kernel per dimension as value-unit pair, ex. x=(1, 'mm').
+
+    Returns
+    -------
+    beam_new : xr.DataArray
+        Smoothed beam, same coordinates and attributes as the input.
+
+    Examples
+    --------
+    smooth(beam, x=(1, 'mm'), y=(1, 'mm'))
+
+    spectrum_smooth = smooth(
+        spectrum,
+        type='boxcar',
+        Frequency=(0.5, 'THz'),
+    )
+    """
+    # --- validation ---
+    # filter type
+    if type not in {'boxcar', 'gaussian'}:
+        raise ValueError(f"Filter type '{type}' not supported, use 'boxcar' or 'gaussian'")
+
+    # validate smoothing widths
+    for dim, (size, unit) in dim_smoothing_width.items():
+        if size < 0:
+            raise ValueError(f"Smoothing width must be zero or positive for dim '{dim}', got {size}")
+
+    # check that all specified dims are in beam.dims
+    unknown_dims = set(dim_smoothing_width) - set(beam.dims)
+    if unknown_dims:
+        raise ValueError(f"Unknown dimensions {unknown_dims} for beam with dims {beam.dims}")
+
+    # smoothing width in pixels, aligned to beam.dims
+    smoothing_widths = []
+    for dim in beam.dims:
+        if dim not in dim_smoothing_width:
+            smoothing_widths.append(0)  # no filtering for unspecified dims
+        else:
+            size, unit = dim_smoothing_width[dim]
+
+            # convert to coordinate units
+            size = rescale_by_units(size, unit, beam[dim].attrs.get('units'))
+
+            # get pixel size
+            pixel_size = pixel_size_coord(beam.coords[dim])
+
+            # normalize to pixel size
+            size_px = size / pixel_size
+
+            # add to smoothing width array
+            smoothing_widths.append(size_px)
+    
+    # apply boxcar smoothing using uniform_filter
+    if type == 'boxcar':
+
+        # round smoothing width to odd integer for uniform_filter
+        width_px = []
+        for w in smoothing_widths:
+            size_px = int(round(w))
+            if size_px % 2 == 0:
+                size_px += 1  # make it odd
+        
+            width_px.append(size_px)
+
+        # apply uniform_filter (sliding average) with the calculated width
+        smoothed_values = uniform_filter(beam.values, size=width_px, mode=mode)
+    
+    elif type == 'gaussian':
+
+        # convert FWHM to sigma for gaussian_filter (np.array to divide element-wise)
+        sigma = np.array(smoothing_widths) / 2.355    # 2.355 = 2·√(2·ln 2)
+        
+        # apply gaussian smoothing using gaussian_filter
+        smoothed_values = gaussian_filter(beam.values, sigma=sigma, mode=mode)
+
+    # copy beam instance (get all attributes and coordinates)
+    beam_new = beam.copy()
+
+    # reasign values
+    beam_new.values = smoothed_values
+
+    # set label of new beam
+    if label is not None:
+        beam_new.attrs["label"] = label
+
+    return beam_new
+
+
+# add noise, optionally with a grain size per dimension
+def add_noise(
+    beam: xr.DataArray,
+    label: str = None,
+    amplitude: float = 0.1,
+    amplitude_type: str = "relative",
+    **dim_grain_size, #: ValUnit
+    ) -> xr.DataArray:
+    """
+    Return a copy of the beam with random noise added.
+
+    The noise is normally distributed. With a grain size it is smoothed by a
+    gaussian kernel of that FWHM (same convention as smooth), then scaled
+    back to std = 1 before the amplitude is applied. Dimensions not named get
+    white noise, one value per pixel. Meant for illustration: the grain size
+    is the FWHM of the kernel, not the measured speckle size of the result.
+
+    Parameters
+    ----------
+    beam : xr.DataArray
+        Input beam, sets shape and pixel size of the noise.
+
+    label : str, default=None
+        Legend/title label of the noisy beam. If None, the label is kept.
+
+    amplitude : float, default=0.1
+        Standard deviation of the noise.
+
+    amplitude_type : str, default='relative'
+        'absolute' : same noise level everywhere
+        'relative' : noise scaled by the beam, amplitude relative to its peak
+
+    **dim_grain_size : ValUnit
+        Grain size per dimension as FWHM, value-unit pair, ex. x=(2, 'cm').
+
+    Returns
+    -------
+    beam_new : xr.DataArray
+        Beam with noise added, same coordinates and attributes as the input.
+
+    Examples
+    --------
+    add_noise(beam, amplitude=0.02)
+
+    beam_noise = add_noise(
+        beam,
+        x=(1, 'mm'),
+        Frequency=(5, 'THz'),
+    )
+    """
+
+    # --- validation ---
+    # amplitude_type
+    if amplitude_type not in {"absolute", "relative"}:
+        raise ValueError(f"Amplitude type '{amplitude_type}' not supported")
+
+    # validate grain sizes
+    for dim, (size, unit) in dim_grain_size.items():
+        if size < 0:
+            raise ValueError(f"Grain size must be zero or positive for dim '{dim}', got {size}")
+
+    # check that all specified dims are in beam.dims
+    unknown_dims = set(dim_grain_size) - set(beam.dims)
+    if unknown_dims:
+        raise ValueError(f"Unknown dimensions {unknown_dims} for beam with dims {beam.dims}")
+
+    # grain size: Build sigma list aligned to da.dims
+    sigmas = []
+    for dim in beam.dims:
+        if dim not in dim_grain_size:
+            sigmas.append(0)  # no filtering for unspecified dims
+        else:
+            size, unit = dim_grain_size[dim]
+
+            # convert to coordinate units
+            size = rescale_by_units(size, unit, beam[dim].attrs.get('units'))
+
+            # get pixel size
+            pixel_size = pixel_size_coord(beam.coords[dim])
+
+            # normalize to pixel size
+            size_px = size / pixel_size
+
+            # convert FWHM to sigma for gaussian_filter
+            sigma = size_px / 2.355    # 2.355 = 2·√(2·ln 2)
+
+            # add to grain size array
+            sigmas.append(sigma)
+
+    # noise (random, normal distribution)
+    noise = np.random.normal(0, 1, beam.shape)
+
+    # add noise (does nothing with sigma=0, 'white' noise)
+    noise = gaussian_filter(noise, sigma=sigmas)
+
+    # Normalize back to std = 1 (after gaussian filter)
+    noise_std = np.std(noise)
+    if noise_std != 0: # catch devision by 0
+        noise = noise / np.std(noise)
+
+    # Determine amplitude
+    if amplitude_type == "absolute":
+        noise = noise * amplitude
+    elif amplitude_type == "relative":
+        # Check what to do if values < 0 (fringe case)
+        amplitude_envelope = amplitude * beam.values / beam.values.max()
+        noise = noise * amplitude_envelope
+
+    # copy beam instance (get all attributes and coordinates)
+    beam_new = beam.copy()
+
+    # reasign values
+    beam_new.values = beam.values + noise
+
+    # add label if set
+    # set label of new beam
+    if label is not None:
+        beam_new.attrs["label"] = label
+
+    return beam_new
 
 
 if __name__ == "__main__":
